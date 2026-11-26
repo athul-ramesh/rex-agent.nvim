@@ -15,6 +15,52 @@ local function copy_config(agent)
   return { argv = argv, label = agent.label, pane = agent.pane }
 end
 
+---@param value string|nil
+---@return string|nil
+local function non_empty(value)
+  if not value or value == "" then
+    return nil
+  end
+  return value
+end
+
+--- When REX_SESSION is unset, ask the CLI for the connected location.
+---@param server string|nil
+---@return RexBinding|nil binding
+---@return string|nil err
+local function whoami_binding(server)
+  local argv = { "rex" }
+  if server then
+    argv[#argv + 1] = "--server"
+    argv[#argv + 1] = server
+  end
+  argv[#argv + 1] = "whoami"
+  argv[#argv + 1] = "--json"
+
+  local result = vim.system(argv, { text = true }):wait()
+  if result.code ~= 0 then
+    local detail = (result.stderr or ""):match("%S") and (result.stderr or ""):gsub("%s+$", "")
+      or ("exit " .. tostring(result.code))
+    return nil, "rex whoami failed: " .. detail
+  end
+
+  local ok, decoded = pcall(vim.json.decode, result.stdout or "")
+  if not ok or type(decoded) ~= "table" then
+    return nil, "rex whoami failed: invalid JSON"
+  end
+
+  local session = non_empty(decoded.session_id)
+  if not session then
+    return nil, "Neovim is not running inside a Rex session"
+  end
+
+  return {
+    server = non_empty(decoded.endpoint),
+    session = session,
+    anchor = non_empty(decoded.block_id),
+  }
+end
+
 ---@return EditorCapture
 function M.capture()
   if vim.bo.buftype ~= "" then
@@ -35,10 +81,19 @@ function M.capture()
     return { tag = "blocked", reason = "Save the buffer before seeding the agent" }
   end
 
-  local server = vim.env.REX_SERVER
-  local session = vim.env.REX_SESSION
-  local anchor = vim.env.REX_BLOCK
-  if not server or server == "" or not session or session == "" or not anchor or anchor == "" then
+  local server = non_empty(vim.env.REX_SERVER)
+  local session = non_empty(vim.env.REX_SESSION)
+  local anchor = non_empty(vim.env.REX_BLOCK)
+  if not session then
+    local discovered, err = whoami_binding(server)
+    if not discovered then
+      return { tag = "blocked", reason = err or "Neovim is not running inside a Rex session" }
+    end
+    session = discovered.session
+    server = server or discovered.server
+    anchor = anchor or discovered.anchor
+  end
+  if not server or not session or not anchor then
     return { tag = "blocked", reason = "Neovim is not running inside a Rex session" }
   end
 
